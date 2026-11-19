@@ -332,6 +332,10 @@ impl RocksDBProvider {
         let mut batch_start = checkpoint + 1;
         let mut batch_num = 0u64;
         let total_batches = total_blocks.div_ceil(HEAL_HISTORY_BATCH_SIZE);
+        // Every key is unwound to the same block (checkpoint + 1), so one unwind per key is
+        // enough. Hot slots change in almost every batch; without this set each of them would
+        // be reloaded and rewritten once per batch.
+        let mut unwound_keys = HashSet::new();
 
         while batch_start <= sf_tip {
             let batch_end = (batch_start + HEAL_HISTORY_BATCH_SIZE - 1).min(sf_tip);
@@ -339,11 +343,12 @@ impl RocksDBProvider {
 
             let changesets = provider.storage_changesets_range(batch_start..=batch_end)?;
 
-            let unique_keys: HashSet<_> = changesets
+            let indices: Vec<_> = changesets
                 .into_iter()
-                .map(|(block_addr, entry)| (block_addr.address(), entry.key, checkpoint + 1))
+                .map(|(block_addr, entry)| (block_addr.address(), entry.key))
+                .filter(|key| unwound_keys.insert(*key))
+                .map(|(address, storage_key)| (address, storage_key, checkpoint + 1))
                 .collect();
-            let indices: Vec<_> = unique_keys.into_iter().collect();
 
             if !indices.is_empty() {
                 tracing::info!(
@@ -438,6 +443,9 @@ impl RocksDBProvider {
         let mut batch_start = checkpoint + 1;
         let mut batch_num = 0u64;
         let total_batches = total_blocks.div_ceil(HEAL_HISTORY_BATCH_SIZE);
+        // Every address is unwound to the same block (checkpoint + 1), so one unwind per
+        // address is enough across all batches.
+        let mut unwound_addresses = HashSet::new();
 
         while batch_start <= sf_tip {
             let batch_end = (batch_start + HEAL_HISTORY_BATCH_SIZE - 1).min(sf_tip);
@@ -445,10 +453,13 @@ impl RocksDBProvider {
 
             let changesets = provider.account_changesets_range(batch_start..=batch_end)?;
 
-            let mut addresses = HashSet::with_capacity(changesets.len());
-            addresses.extend(changesets.iter().map(|(_, cs)| cs.address));
             let unwind_from = checkpoint + 1;
-            let indices: Vec<_> = addresses.into_iter().map(|addr| (addr, unwind_from)).collect();
+            let indices: Vec<_> = changesets
+                .iter()
+                .map(|(_, cs)| cs.address)
+                .filter(|address| unwound_addresses.insert(*address))
+                .map(|address| (address, unwind_from))
+                .collect();
 
             if !indices.is_empty() {
                 tracing::info!(
