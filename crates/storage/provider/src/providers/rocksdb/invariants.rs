@@ -25,6 +25,10 @@ use std::collections::HashSet;
 /// Balances memory usage against iteration overhead.
 const HEAL_HISTORY_BATCH_SIZE: u64 = 10_000;
 
+/// Number of keys per write batch when unwinding history indices during healing. Chunks are
+/// built in parallel; each key is in exactly one chunk, so chunks touch disjoint shards.
+const HEAL_UNWIND_CHUNK_SIZE: usize = 1024;
+
 impl RocksDBProvider {
     /// Checks consistency of `RocksDB` tables against MDBX stage checkpoints.
     ///
@@ -361,8 +365,13 @@ impl RocksDBProvider {
                     "StoragesHistory: unwinding batch"
                 );
 
-                let batch = self.unwind_storage_history_indices(&indices)?;
-                self.commit_batch(batch)?;
+                let batches = indices
+                    .par_chunks(HEAL_UNWIND_CHUNK_SIZE)
+                    .map(|chunk| self.unwind_storage_history_indices(chunk))
+                    .collect::<ProviderResult<Vec<_>>>()?;
+                for batch in batches {
+                    self.commit_batch(batch)?;
+                }
             }
 
             batch_start = batch_end + 1;
@@ -472,8 +481,13 @@ impl RocksDBProvider {
                     "AccountsHistory: unwinding batch"
                 );
 
-                let batch = self.unwind_account_history_indices(&indices)?;
-                self.commit_batch(batch)?;
+                let batches = indices
+                    .par_chunks(HEAL_UNWIND_CHUNK_SIZE)
+                    .map(|chunk| self.unwind_account_history_indices(chunk))
+                    .collect::<ProviderResult<Vec<_>>>()?;
+                for batch in batches {
+                    self.commit_batch(batch)?;
+                }
             }
 
             batch_start = batch_end + 1;
