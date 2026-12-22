@@ -877,9 +877,6 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                         }
 
                         timings.write_hashed_state += start.elapsed();
-                    } else {
-                        // Non-TrieDB mode: write hashed state to MDBX
-                        self.write_hashed_state(&trie_data.hashed_state)?;
                     }
                 }
             }
