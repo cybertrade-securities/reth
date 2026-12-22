@@ -41,6 +41,7 @@ derive_more.workspace = true
 rustc-hash = { workspace = true, optional = true, features = ["std"] }
 sysinfo = { workspace = true, features = ["system"] }
 parking_lot = { workspace = true, optional = true }
+imbl = { workspace = true, optional = true }
 
 # arbitrary utils
 strum = { workspace = true, features = ["derive"], optional = true }
@@ -52,8 +53,9 @@ libc.workspace = true
 # reth libs with arbitrary
 reth-primitives-traits = { workspace = true, features = ["reth-codec"] }
 reth-prune-types.workspace = true
+reth-trie-common.workspace = true
 
-alloy-primitives = { workspace = true, features = ["getrandom"] }
+alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 alloy-consensus.workspace = true
 
 serde_json.workspace = true
@@ -64,6 +66,7 @@ serde.workspace = true
 
 arbitrary = { workspace = true, features = ["derive"] }
 proptest.workspace = true
+rand.workspace = true
 
 assert_matches.workspace = true
 
@@ -78,6 +81,7 @@ mdbx = [
     "dep:metrics",
     "dep:strum",
     "dep:rustc-hash",
+    "dep:imbl",
 ]
 test-utils = [
     "dep:tempfile",

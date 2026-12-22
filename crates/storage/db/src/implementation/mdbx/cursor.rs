@@ -1,6 +1,6 @@
 //! Cursor wrapper for libmdbx-sys.
 
-use super::utils::*;
+use super::{state_buffer::BufferedCursor, utils::*};
 use crate::{
     metrics::{Operation, TableOperationMetrics},
     DatabaseError,
@@ -27,6 +27,8 @@ pub type CursorRW<T> = Cursor<RW, T>;
 pub struct Cursor<K: TransactionKind, T: Table> {
     /// Inner `libmdbx` cursor.
     pub(crate) inner: reth_libmdbx::Cursor<K>,
+    /// Merges the state buffer into what `inner` reads, if it covers this table.
+    buffered: Option<BufferedCursor>,
     /// Cache buffer that receives compressed values.
     buf: Vec<u8>,
     /// Per-table operation metrics. If `None`, metrics are not recorded.
@@ -38,9 +40,10 @@ pub struct Cursor<K: TransactionKind, T: Table> {
 impl<K: TransactionKind, T: Table> Cursor<K, T> {
     pub(crate) const fn new_with_metrics(
         inner: reth_libmdbx::Cursor<K>,
+        buffered: Option<BufferedCursor>,
         metrics: Option<TableOperationMetrics>,
     ) -> Self {
-        Self { inner, buf: Vec::new(), metrics, _dbi: PhantomData }
+        Self { inner, buffered, buf: Vec::new(), metrics, _dbi: PhantomData }
     }
 
     /// If `self.metrics` is `Some(...)`, record a metric with the provided operation and value
@@ -74,6 +77,16 @@ where
     res.map_err(|e| DatabaseError::Read(e.into()))?.map(decoder::<T>).transpose()
 }
 
+/// Decodes an entry of the state buffer's merged view.
+fn decode_entry<T: Table>(entry: Option<(&[u8], &[u8])>) -> PairResult<T> {
+    entry.map(|(key, value)| decoder::<T>((Cow::Borrowed(key), Cow::Borrowed(value)))).transpose()
+}
+
+/// Decodes the value of an entry of the state buffer's merged view.
+fn decode_entry_value<T: Table>(entry: Option<(&[u8], &[u8])>) -> ValueOnlyResult<T> {
+    entry.map(|(_, value)| decode_one::<T>(Cow::Borrowed(value))).transpose()
+}
+
 /// Some types don't support compression (eg. B256), and we don't want to be copying them to the
 /// allocated buffer when we can just use their reference.
 macro_rules! compress_to_buf_or_ref {
@@ -90,36 +103,57 @@ macro_rules! compress_to_buf_or_ref {
 
 impl<K: TransactionKind, T: Table> DbCursorRO<T> for Cursor<K, T> {
     fn first(&mut self) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.first(&mut self.inner)?)
+        }
         decode::<T>(self.inner.first())
     }
 
     fn seek_exact(&mut self, key: <T as Table>::Key) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.seek_exact(&mut self.inner, key.encode().as_ref())?)
+        }
         decode::<T>(self.inner.set_key(key.encode().as_ref()))
     }
 
     fn seek(&mut self, key: <T as Table>::Key) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.seek(&mut self.inner, key.encode().as_ref())?)
+        }
         decode::<T>(self.inner.set_range(key.encode().as_ref()))
     }
 
     fn next(&mut self) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.next(&mut self.inner)?)
+        }
         decode::<T>(self.inner.next())
     }
 
     fn prev(&mut self) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.prev(&mut self.inner)?)
+        }
         decode::<T>(self.inner.prev())
     }
 
     fn last(&mut self) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.last(&mut self.inner)?)
+        }
         decode::<T>(self.inner.last())
     }
 
     fn current(&mut self) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.current(&mut self.inner)?)
+        }
         decode::<T>(self.inner.get_current())
     }
 
     fn walk(&mut self, start_key: Option<T::Key>) -> Result<Walker<'_, T, Self>, DatabaseError> {
         let start = if let Some(start_key) = start_key {
-            decode::<T>(self.inner.set_range(start_key.encode().as_ref())).transpose()
+            self.seek(start_key).transpose()
         } else {
             self.first().transpose()
         };
@@ -132,14 +166,13 @@ impl<K: TransactionKind, T: Table> DbCursorRO<T> for Cursor<K, T> {
         range: impl RangeBounds<T::Key>,
     ) -> Result<RangeWalker<'_, T, Self>, DatabaseError> {
         let start = match range.start_bound().cloned() {
-            Bound::Included(key) => self.inner.set_range(key.encode().as_ref()),
+            Bound::Included(key) => self.seek(key),
             Bound::Excluded(_key) => {
                 unreachable!("Rust doesn't allow for Bound::Excluded in starting bounds");
             }
-            Bound::Unbounded => self.inner.first(),
+            Bound::Unbounded => self.first(),
         };
-        let start = decode::<T>(start).transpose();
-        Ok(RangeWalker::new(self, start, range.end_bound().cloned()))
+        Ok(RangeWalker::new(self, start.transpose(), range.end_bound().cloned()))
     }
 
     fn walk_back(
@@ -147,7 +180,7 @@ impl<K: TransactionKind, T: Table> DbCursorRO<T> for Cursor<K, T> {
         start_key: Option<T::Key>,
     ) -> Result<ReverseWalker<'_, T, Self>, DatabaseError> {
         let start = if let Some(start_key) = start_key {
-            decode::<T>(self.inner.set_range(start_key.encode().as_ref()))
+            self.seek(start_key)
         } else {
             self.last()
         }
@@ -160,16 +193,25 @@ impl<K: TransactionKind, T: Table> DbCursorRO<T> for Cursor<K, T> {
 impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
     /// Returns the previous `(key, value)` pair of a DUPSORT table.
     fn prev_dup(&mut self) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.prev_dup(&mut self.inner)?)
+        }
         decode::<T>(self.inner.prev_dup())
     }
 
     /// Returns the next `(key, value)` pair of a DUPSORT table.
     fn next_dup(&mut self) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.next_dup(&mut self.inner)?)
+        }
         decode::<T>(self.inner.next_dup())
     }
 
     /// Returns the last `value` of the current duplicate `key`.
     fn last_dup(&mut self) -> ValueOnlyResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry_value::<T>(buffered.last_dup(&mut self.inner)?)
+        }
         self.inner
             .last_dup()
             .map_err(|e| DatabaseError::Read(e.into()))?
@@ -179,11 +221,17 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
 
     /// Returns the next `(key, value)` pair skipping the duplicates.
     fn next_no_dup(&mut self) -> PairResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry::<T>(buffered.next_no_dup(&mut self.inner)?)
+        }
         decode::<T>(self.inner.next_nodup())
     }
 
     /// Returns the next `value` of a duplicate `key`.
     fn next_dup_val(&mut self) -> ValueOnlyResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry_value::<T>(buffered.next_dup(&mut self.inner)?)
+        }
         self.inner
             .next_dup()
             .map_err(|e| DatabaseError::Read(e.into()))?
@@ -196,6 +244,13 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
         key: <T as Table>::Key,
         subkey: <T as DupSort>::SubKey,
     ) -> ValueOnlyResult<T> {
+        if let Some(buffered) = &mut self.buffered {
+            return decode_entry_value::<T>(buffered.seek_subkey(
+                &mut self.inner,
+                key.encode().as_ref(),
+                subkey.encode().as_ref(),
+            )?)
+        }
         self.inner
             .get_both_range(key.encode().as_ref(), subkey.encode().as_ref())
             .map_err(|e| DatabaseError::Read(e.into()))?
@@ -214,27 +269,16 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
         subkey: Option<T::SubKey>,
     ) -> Result<DupWalker<'_, T, Self>, DatabaseError> {
         let start = match (key, subkey) {
-            (Some(key), Some(subkey)) => {
-                let encoded_key = key.encode();
-                self.inner
-                    .get_both_range(encoded_key.as_ref(), subkey.encode().as_ref())
-                    .map_err(|e| DatabaseError::Read(e.into()))?
-                    .map(|val| decoder::<T>((Cow::Borrowed(encoded_key.as_ref()), val)))
-            }
-            (Some(key), None) => {
-                let encoded_key = key.encode();
-                self.inner
-                    .set(encoded_key.as_ref())
-                    .map_err(|e| DatabaseError::Read(e.into()))?
-                    .map(|val| decoder::<T>((Cow::Borrowed(encoded_key.as_ref()), val)))
-            }
+            (Some(key), Some(subkey)) => self
+                .seek_by_key_subkey(key.clone(), subkey)
+                .map(|value| value.map(|value| (key, value)))
+                .transpose(),
+            (Some(key), None) => self.seek_exact(key).transpose(),
             (None, Some(subkey)) => {
                 if let Some((key, _)) = self.first()? {
-                    let encoded_key = key.encode();
-                    self.inner
-                        .get_both_range(encoded_key.as_ref(), subkey.encode().as_ref())
-                        .map_err(|e| DatabaseError::Read(e.into()))?
-                        .map(|val| decoder::<T>((Cow::Borrowed(encoded_key.as_ref()), val)))
+                    self.seek_by_key_subkey(key.clone(), subkey)
+                        .map(|value| value.map(|value| (key, value)))
+                        .transpose()
                 } else {
                     Some(Err(DatabaseError::Read(MDBXError::NotFound.into())))
                 }
@@ -261,6 +305,9 @@ impl<T: Table> DbCursorRW<T> for Cursor<RW, T> {
             Operation::CursorUpsert,
             Some(value.unwrap_or(&self.buf).len()),
             |this| {
+                if let Some(buffered) = &mut this.buffered {
+                    return buffered.put(key.as_ref(), value.unwrap_or(&this.buf))
+                }
                 this.inner
                     .put(key.as_ref(), value.unwrap_or(&this.buf), WriteFlags::UPSERT)
                     .map_err(|e| {
@@ -283,6 +330,18 @@ impl<T: Table> DbCursorRW<T> for Cursor<RW, T> {
             Operation::CursorInsert,
             Some(value.unwrap_or(&self.buf).len()),
             |this| {
+                if let Some(buffered) = &mut this.buffered {
+                    if buffered.seek_exact(&mut this.inner, key.as_ref())?.is_some() {
+                        return Err(DatabaseWriteError {
+                            info: MDBXError::KeyExist.into(),
+                            operation: DatabaseWriteOperation::CursorInsert,
+                            table_name: T::NAME,
+                            key: key.into_vec(),
+                        }
+                        .into())
+                    }
+                    return buffered.put(key.as_ref(), value.unwrap_or(&this.buf))
+                }
                 this.inner
                     .put(key.as_ref(), value.unwrap_or(&this.buf), WriteFlags::NO_OVERWRITE)
                     .map_err(|e| {
@@ -307,6 +366,9 @@ impl<T: Table> DbCursorRW<T> for Cursor<RW, T> {
             Operation::CursorAppend,
             Some(value.unwrap_or(&self.buf).len()),
             |this| {
+                if let Some(buffered) = &mut this.buffered {
+                    return buffered.put(key.as_ref(), value.unwrap_or(&this.buf))
+                }
                 this.inner
                     .put(key.as_ref(), value.unwrap_or(&this.buf), WriteFlags::APPEND)
                     .map_err(|e| {
@@ -324,6 +386,9 @@ impl<T: Table> DbCursorRW<T> for Cursor<RW, T> {
 
     fn delete_current(&mut self) -> Result<(), DatabaseError> {
         self.execute_with_operation_metric(Operation::CursorDeleteCurrent, None, |this| {
+            if let Some(buffered) = &mut this.buffered {
+                return buffered.delete_current()
+            }
             this.inner.del(WriteFlags::CURRENT).map_err(|e| DatabaseError::Delete(e.into()))
         })
     }
@@ -332,6 +397,9 @@ impl<T: Table> DbCursorRW<T> for Cursor<RW, T> {
 impl<T: DupSort> DbDupCursorRW<T> for Cursor<RW, T> {
     fn delete_current_duplicates(&mut self) -> Result<(), DatabaseError> {
         self.execute_with_operation_metric(Operation::CursorDeleteCurrentDuplicates, None, |this| {
+            if let Some(buffered) = &mut this.buffered {
+                return buffered.delete_current_duplicates(&mut this.inner)
+            }
             this.inner.del(WriteFlags::NO_DUP_DATA).map_err(|e| DatabaseError::Delete(e.into()))
         })
     }
@@ -343,6 +411,9 @@ impl<T: DupSort> DbDupCursorRW<T> for Cursor<RW, T> {
             Operation::CursorAppendDup,
             Some(value.unwrap_or(&self.buf).len()),
             |this| {
+                if let Some(buffered) = &mut this.buffered {
+                    return buffered.put(key.as_ref(), value.unwrap_or(&this.buf))
+                }
                 this.inner
                     .put(key.as_ref(), value.unwrap_or(&this.buf), WriteFlags::APPEND_DUP)
                     .map_err(|e| {

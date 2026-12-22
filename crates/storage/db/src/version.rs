@@ -10,6 +10,10 @@ pub const DB_VERSION_FILE_NAME: &str = "database.version";
 /// The version of the database stored in the [`DB_VERSION_FILE_NAME`] file in the same directory as
 /// database.
 pub const DB_VERSION: u64 = 2;
+/// Version while the newest state is partly in the state buffer's journal. Binaries that do not
+/// know the state buffer refuse to open such a database instead of reading old state from the
+/// tables.
+pub const STATE_BUFFER_DB_VERSION: u64 = 3;
 
 /// Error when checking a database version using [`check_db_version_file`]
 #[derive(thiserror::Error, Debug)]
@@ -47,7 +51,7 @@ pub enum DatabaseVersionError {
 /// Otherwise, returns different [`DatabaseVersionError`] error variants.
 pub fn check_db_version_file<P: AsRef<Path>>(db_path: P) -> Result<(), DatabaseVersionError> {
     let version = get_db_version(db_path)?;
-    if version != DB_VERSION {
+    if version != DB_VERSION && version != STATE_BUFFER_DB_VERSION {
         return Err(DatabaseVersionError::VersionMismatch { version })
     }
 
@@ -76,6 +80,21 @@ pub fn get_db_version<P: AsRef<Path>>(db_path: P) -> Result<u64, DatabaseVersion
 /// and will entirely replace its contents if it does.
 pub fn create_db_version_file<P: AsRef<Path>>(db_path: P) -> io::Result<()> {
     fs::write(db_version_file_path(db_path), DB_VERSION.to_string())
+}
+
+/// Records whether the database's newest state is partly in the state buffer's journal.
+#[cfg(feature = "mdbx")]
+pub(crate) fn set_state_buffer_db_version(db_path: &Path, buffered: bool) -> io::Result<()> {
+    let version = if buffered { STATE_BUFFER_DB_VERSION } else { DB_VERSION };
+    if get_db_version(db_path).is_ok_and(|current| current == version) {
+        return Ok(())
+    }
+    let path = db_version_file_path(db_path);
+    let new_path = path.with_extension("version.new");
+    fs::write(&new_path, version.to_string())?;
+    fs::File::open(&new_path)?.sync_all()?;
+    fs::rename(&new_path, &path)?;
+    fs::File::open(db_path)?.sync_all()
 }
 
 /// Returns a database version file path.

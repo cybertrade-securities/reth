@@ -1,6 +1,10 @@
 //! Transaction wrapper for libmdbx-sys.
 
-use super::{cursor::Cursor, utils::*};
+use super::{
+    cursor::Cursor,
+    state_buffer::{BufferedCursor, BufferedTable, TxBuffer},
+    utils::*,
+};
 use crate::{
     metrics::{DatabaseEnvMetrics, Operation, TransactionMode, TransactionOutcome},
     DatabaseError,
@@ -14,6 +18,7 @@ use reth_storage_errors::db::{DatabaseWriteError, DatabaseWriteOperation};
 use reth_tracing::tracing::{debug, instrument, trace, warn};
 use std::{
     backtrace::Backtrace,
+    borrow::Cow,
     collections::HashMap,
     marker::PhantomData,
     sync::{
@@ -32,6 +37,9 @@ pub struct Tx<K: TransactionKind> {
     /// Libmdbx-sys transaction.
     inner: Transaction<K>,
 
+    /// State buffer as this transaction sees it, if enabled.
+    buffer: Option<TxBuffer>,
+
     /// Cached MDBX DBIs for reuse.
     dbis: Arc<HashMap<&'static str, MDBX_dbi>>,
 
@@ -48,6 +56,7 @@ impl<K: TransactionKind> Tx<K> {
     #[track_caller]
     pub(crate) fn new(
         inner: Transaction<K>,
+        buffer: Option<TxBuffer>,
         dbis: Arc<HashMap<&'static str, MDBX_dbi>>,
         env_metrics: Option<Arc<DatabaseEnvMetrics>>,
     ) -> reth_libmdbx::Result<Self> {
@@ -59,7 +68,7 @@ impl<K: TransactionKind> Tx<K> {
                 Ok(handler)
             })
             .transpose()?;
-        Ok(Self { inner, dbis, metrics_handler })
+        Ok(Self { inner, buffer, dbis, metrics_handler })
     }
 
     /// Returns a reference to the inner libmdbx transaction.
@@ -91,6 +100,11 @@ impl<K: TransactionKind> Tx<K> {
         self.get_dbi_raw(T::NAME)
     }
 
+    /// Cursor over the state buffer, if it covers this table.
+    fn buffered_cursor<T: Table>(&self) -> Option<BufferedCursor> {
+        self.buffer.as_ref().and_then(|buffer| Some(buffer.cursor(BufferedTable::by_name(T::NAME)?)))
+    }
+
     /// Create db Cursor
     pub fn new_cursor<T: Table>(&self) -> Result<Cursor<K, T>, DatabaseError> {
         let inner = self
@@ -100,6 +114,7 @@ impl<K: TransactionKind> Tx<K> {
 
         Ok(Cursor::new_with_metrics(
             inner,
+            self.buffered_cursor::<T>(),
             self.metrics_handler.as_ref().map(|h| h.env_metrics.table_operation_metrics(T::NAME)),
         ))
     }
@@ -294,6 +309,17 @@ impl<K: TransactionKind> DbTx for Tx<K> {
         &self,
         key: &<T::Key as Encode>::Encoded,
     ) -> Result<Option<T::Value>, DatabaseError> {
+        if let Some(mut buffered) = self.buffered_cursor::<T>() {
+            return self.execute_with_operation_metric::<T, _>(Operation::Get, None, |tx| {
+                let mut inner = tx
+                    .cursor_with_dbi(self.get_dbi::<T>()?)
+                    .map_err(|e| DatabaseError::InitCursor(e.into()))?;
+                buffered
+                    .seek_exact(&mut inner, key.as_ref())?
+                    .map(|(_, value)| decode_one::<T>(Cow::Borrowed(value)))
+                    .transpose()
+            })
+        }
         self.execute_with_operation_metric::<T, _>(Operation::Get, None, |tx| {
             tx.get(self.get_dbi::<T>()?, key.as_ref())
                 .map_err(|e| DatabaseError::Read(e.into()))?
@@ -305,7 +331,13 @@ impl<K: TransactionKind> DbTx for Tx<K> {
     #[instrument(name = "Tx::commit", level = "debug", target = "providers::db", skip_all)]
     fn commit(self) -> Result<(), DatabaseError> {
         self.execute_with_close_transaction_metric(TransactionOutcome::Commit, |this| {
-            match this.inner.commit().map_err(|e| DatabaseError::Commit(e.into())) {
+            let Self { inner, buffer, .. } = this;
+            let commit = || inner.commit().map_err(|e| DatabaseError::Commit(e.into()));
+            let result = match buffer {
+                Some(buffer) => buffer.commit(commit),
+                None => commit(),
+            };
+            match result {
                 Ok(latency) => (Ok(()), Some(latency)),
                 Err(e) => (Err(e), None),
             }
@@ -328,7 +360,8 @@ impl<K: TransactionKind> DbTx for Tx<K> {
         self.new_cursor()
     }
 
-    /// Returns number of entries in the table using cheap DB stats invocation.
+    /// Returns number of entries in the table using cheap DB stats invocation. Does not count the
+    /// state buffer.
     fn entries<T: Table>(&self) -> Result<usize, DatabaseError> {
         Ok(self
             .inner
@@ -382,6 +415,13 @@ impl Tx<RW> {
         let key = key.encode();
         let value = value.compress();
         let (operation, write_operation, flags) = kind.into_operation_and_flags();
+        if let Some(mut buffered) = self.buffered_cursor::<T>() {
+            return self.execute_with_operation_metric::<T, _>(
+                operation,
+                Some(value.as_ref().len()),
+                |_| buffered.put(key.as_ref(), value.as_ref()),
+            )
+        }
         self.execute_with_operation_metric::<T, _>(operation, Some(value.as_ref().len()), |tx| {
             tx.put(self.get_dbi::<T>()?, key.as_ref(), value, flags).map_err(|e| {
                 DatabaseWriteError {
@@ -420,6 +460,14 @@ impl DbTxMut for Tx<RW> {
             data = Some(value.as_ref());
         };
 
+        if let Some(mut buffered) = self.buffered_cursor::<T>() {
+            return self.execute_with_operation_metric::<T, _>(Operation::Delete, None, |tx| {
+                let mut inner = tx
+                    .cursor_with_dbi(self.get_dbi::<T>()?)
+                    .map_err(|e| DatabaseError::InitCursor(e.into()))?;
+                buffered.delete(&mut inner, key.encode().as_ref(), data)
+            })
+        }
         self.execute_with_operation_metric::<T, _>(Operation::Delete, None, |tx| {
             tx.del(self.get_dbi::<T>()?, key.encode(), data)
                 .map_err(|e| DatabaseError::Delete(e.into()))
@@ -428,6 +476,9 @@ impl DbTxMut for Tx<RW> {
 
     fn clear<T: Table>(&self) -> Result<(), DatabaseError> {
         self.inner.clear_db(self.get_dbi::<T>()?).map_err(|e| DatabaseError::Delete(e.into()))?;
+        if let (Some(buffer), Some(table)) = (&self.buffer, BufferedTable::by_name(T::NAME)) {
+            buffer.clear(table);
+        }
 
         Ok(())
     }

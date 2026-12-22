@@ -62,6 +62,14 @@ pub struct DatabaseArgs {
         value_parser = value_parser!(SyncMode),
     )]
     pub sync_mode: Option<SyncMode>,
+    /// Number of commits over which changes of the state and trie tables are collected in memory.
+    ///
+    /// Reduces disk writes: the changes go to a journal at first, and every commit moves one slice
+    /// of them into the tables. The journal is replayed on startup. Without this option, everything
+    /// still in the journal is moved into the tables on startup. Needs storage v2 and a synced
+    /// database.
+    #[arg(long = "db.state-buffer-commits")]
+    pub state_buffer_commits: Option<usize>,
     /// `RocksDB` block cache size (e.g., 512MB, 4GB).
     ///
     /// Controls the size of the in-memory LRU cache for decompressed `RocksDB` blocks.
@@ -99,6 +107,7 @@ impl DatabaseArgs {
             .with_growth_step(self.growth_step)
             .with_max_readers(self.max_readers)
             .with_sync_mode(self.sync_mode)
+            .with_state_buffer_commits(self.state_buffer_commits)
     }
 }
 

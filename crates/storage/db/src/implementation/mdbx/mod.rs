@@ -29,11 +29,15 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+use state_buffer::{ReadOnlyStateBuffer, SharedStateBuffer};
 use tx::Tx;
+
+pub use state_buffer::STATE_BUFFER_JOURNAL;
 
 pub mod cursor;
 pub mod tx;
 
+mod state_buffer;
 mod utils;
 
 /// 1 KB in bytes
@@ -119,6 +123,10 @@ pub struct DatabaseArguments {
     /// environments). Choose `SafeNoSync` if performance is more important and occasional data
     /// loss is acceptable (e.g., testing or ephemeral data).
     sync_mode: SyncMode,
+    /// Commits over which changes of the state and trie tables are collected in memory before they
+    /// are written to the tables. `None` writes them with every commit. Needs storage v2 and a
+    /// synced database.
+    state_buffer_commits: Option<usize>,
 }
 
 impl Default for DatabaseArguments {
@@ -143,6 +151,7 @@ impl DatabaseArguments {
             exclusive: None,
             max_readers: None,
             sync_mode: SyncMode::Durable,
+            state_buffer_commits: None,
         }
     }
 
@@ -243,10 +252,23 @@ impl DatabaseArguments {
         self
     }
 
+    /// Set the number of commits the state buffer collects.
+    pub const fn with_state_buffer_commits(mut self, state_buffer_commits: Option<usize>) -> Self {
+        self.state_buffer_commits = state_buffer_commits;
+        self
+    }
+
     /// Returns the client version if any.
     pub const fn client_version(&self) -> &ClientVersion {
         &self.client_version
     }
+}
+
+/// State buffer of an environment, by how the environment was opened.
+#[derive(Debug, Clone)]
+enum EnvStateBuffer {
+    Shared(Arc<SharedStateBuffer>),
+    ReadOnly(Arc<ReadOnlyStateBuffer>),
 }
 
 /// Wrapper for the libmdbx environment: [Environment]
@@ -264,6 +286,8 @@ pub struct DatabaseEnv {
     dbis: Arc<HashMap<&'static str, ffi::MDBX_dbi>>,
     /// Cache for metric handles. If `None`, metrics are not recorded.
     metrics: Option<Arc<DatabaseEnvMetrics>>,
+    /// Collects changes of the state and trie tables, if enabled.
+    state_buffer: Option<EnvStateBuffer>,
     /// Write lock for when dealing with a read-write environment.
     _lock_file: Option<StorageLock>,
 }
@@ -273,8 +297,24 @@ impl Database for DatabaseEnv {
     type TXMut = tx::Tx<RW>;
 
     fn tx(&self) -> Result<Self::TX, DatabaseError> {
+        let (inner, buffer) = match &self.state_buffer {
+            Some(EnvStateBuffer::Shared(buffer)) => buffer
+                .begin_ro(&self.inner)
+                .map(|(inner, buffer)| (inner, Some(buffer)))
+                .map_err(|e| DatabaseError::InitTx(e.into()))?,
+            Some(EnvStateBuffer::ReadOnly(loader)) => {
+                let inner =
+                    self.inner.begin_ro_txn().map_err(|e| DatabaseError::InitTx(e.into()))?;
+                let buffer = loader.buffer(&inner)?;
+                (inner, buffer)
+            }
+            None => {
+                (self.inner.begin_ro_txn().map_err(|e| DatabaseError::InitTx(e.into()))?, None)
+            }
+        };
         Tx::new(
-            self.inner.begin_ro_txn().map_err(|e| DatabaseError::InitTx(e.into()))?,
+            inner,
+            buffer,
             self.dbis.clone(),
             self.metrics.clone(),
         )
@@ -282,8 +322,16 @@ impl Database for DatabaseEnv {
     }
 
     fn tx_mut(&self) -> Result<Self::TXMut, DatabaseError> {
+        let (inner, buffer) = match &self.state_buffer {
+            Some(EnvStateBuffer::Shared(buffer)) => {
+                buffer.begin_rw(&self.inner).map(|(inner, buffer)| (inner, Some(buffer)))
+            }
+            _ => self.inner.begin_rw_txn().map(|inner| (inner, None)),
+        }
+        .map_err(|e| DatabaseError::InitTx(e.into()))?;
         Tx::new(
-            self.inner.begin_rw_txn().map_err(|e| DatabaseError::InitTx(e.into()))?,
+            inner,
+            buffer,
             self.dbis.clone(),
             self.metrics.clone(),
         )
@@ -542,11 +590,21 @@ impl DatabaseEnv {
             inner_env.set_max_read_transaction_duration(max_read_transaction_duration);
         }
 
+        let inner = inner_env.open(path).map_err(|e| DatabaseError::Open(e.into()))?;
+        let state_buffer = match kind {
+            DatabaseEnvKind::RO => Some(EnvStateBuffer::ReadOnly(Arc::default())),
+            DatabaseEnvKind::RW => {
+                SharedStateBuffer::open(&inner, path, args.state_buffer_commits)?
+                    .map(|buffer| EnvStateBuffer::Shared(Arc::new(buffer)))
+            }
+        };
+
         let env = Self {
-            inner: inner_env.open(path).map_err(|e| DatabaseError::Open(e.into()))?,
+            inner,
             path: path.to_path_buf(),
             dbis: Arc::default(),
             metrics: None,
+            state_buffer,
             _lock_file,
         };
 
