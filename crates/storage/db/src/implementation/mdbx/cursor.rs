@@ -35,6 +35,9 @@ pub struct Cursor<K: TransactionKind, T: Table> {
     metrics: Option<TableOperationMetrics>,
     /// Phantom data to enforce encoding/decoding.
     _dbi: PhantomData<T>,
+    /// Whether all value reads through this cursor should request read-ahead.
+    #[cfg(target_os = "linux")]
+    prefetch: bool,
 }
 
 impl<K: TransactionKind, T: Table> Cursor<K, T> {
@@ -42,8 +45,17 @@ impl<K: TransactionKind, T: Table> Cursor<K, T> {
         inner: reth_libmdbx::Cursor<K>,
         buffered: Option<BufferedCursor>,
         metrics: Option<TableOperationMetrics>,
+        #[cfg(target_os = "linux")] prefetch: bool,
     ) -> Self {
-        Self { inner, buffered, buf: Vec::new(), metrics, _dbi: PhantomData }
+        Self {
+            inner,
+            buffered,
+            buf: Vec::new(),
+            metrics,
+            _dbi: PhantomData,
+            #[cfg(target_os = "linux")]
+            prefetch,
+        }
     }
 
     /// If `self.metrics` is `Some(...)`, record a metric with the provided operation and value
@@ -101,54 +113,84 @@ macro_rules! compress_to_buf_or_ref {
     };
 }
 
+/// Selects the value decoder inside the existing MDBX cursor lookup.
+macro_rules! read_pair {
+    ($self:ident, $method:ident($($arg:expr),* $(,)?)) => {{
+        #[cfg(target_os = "linux")]
+        if $self.prefetch {
+            $self.inner.$method::<Cow<'_, [u8]>, super::value_prefetch::PrefetchValue<'_>>($($arg),*)
+                .map(|entry| entry.map(|(key, value)| (key, value.0)))
+        } else {
+            $self.inner.$method($($arg),*)
+        }
+        #[cfg(not(target_os = "linux"))]
+        $self.inner.$method($($arg),*)
+    }};
+}
+
+/// Selects the decoder for cursor operations returning only a value.
+macro_rules! read_value {
+    ($self:ident, $method:ident($($arg:expr),* $(,)?)) => {{
+        #[cfg(target_os = "linux")]
+        if $self.prefetch {
+            $self.inner.$method::<super::value_prefetch::PrefetchValue<'_>>($($arg),*)
+                .map(|entry| entry.map(|value| value.0))
+        } else {
+            $self.inner.$method($($arg),*)
+        }
+        #[cfg(not(target_os = "linux"))]
+        $self.inner.$method($($arg),*)
+    }};
+}
+
 impl<K: TransactionKind, T: Table> DbCursorRO<T> for Cursor<K, T> {
     fn first(&mut self) -> PairResult<T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.first(&mut self.inner)?)
         }
-        decode::<T>(self.inner.first())
+        decode::<T>(read_pair!(self, first()))
     }
 
     fn seek_exact(&mut self, key: <T as Table>::Key) -> PairResult<T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.seek_exact(&mut self.inner, key.encode().as_ref())?)
         }
-        decode::<T>(self.inner.set_key(key.encode().as_ref()))
+        decode::<T>(read_pair!(self, set_key(key.encode().as_ref())))
     }
 
     fn seek(&mut self, key: <T as Table>::Key) -> PairResult<T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.seek(&mut self.inner, key.encode().as_ref())?)
         }
-        decode::<T>(self.inner.set_range(key.encode().as_ref()))
+        decode::<T>(read_pair!(self, set_range(key.encode().as_ref())))
     }
 
     fn next(&mut self) -> PairResult<T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.next(&mut self.inner)?)
         }
-        decode::<T>(self.inner.next())
+        decode::<T>(read_pair!(self, next()))
     }
 
     fn prev(&mut self) -> PairResult<T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.prev(&mut self.inner)?)
         }
-        decode::<T>(self.inner.prev())
+        decode::<T>(read_pair!(self, prev()))
     }
 
     fn last(&mut self) -> PairResult<T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.last(&mut self.inner)?)
         }
-        decode::<T>(self.inner.last())
+        decode::<T>(read_pair!(self, last()))
     }
 
     fn current(&mut self) -> PairResult<T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.current(&mut self.inner)?)
         }
-        decode::<T>(self.inner.get_current())
+        decode::<T>(read_pair!(self, get_current()))
     }
 
     fn walk(&mut self, start_key: Option<T::Key>) -> Result<Walker<'_, T, Self>, DatabaseError> {
@@ -172,21 +214,25 @@ impl<K: TransactionKind, T: Table> DbCursorRO<T> for Cursor<K, T> {
             }
             Bound::Unbounded => self.first(),
         };
-        Ok(RangeWalker::new(self, start.transpose(), range.end_bound().cloned()))
+        let start = start.transpose();
+        Ok(RangeWalker::new(self, start, range.end_bound().cloned()))
     }
 
     fn walk_back(
         &mut self,
         start_key: Option<T::Key>,
     ) -> Result<ReverseWalker<'_, T, Self>, DatabaseError> {
-        let start = if let Some(start_key) = start_key {
-            self.seek(start_key)
-        } else {
-            self.last()
-        }
-        .transpose();
+        let start =
+            if let Some(start_key) = start_key { self.seek(start_key) } else { self.last() }
+                .transpose();
 
         Ok(ReverseWalker::new(self, start))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prefetch(&mut self, enabled: bool) -> &mut Self {
+        self.prefetch = enabled;
+        self
     }
 }
 
@@ -196,7 +242,7 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.prev_dup(&mut self.inner)?)
         }
-        decode::<T>(self.inner.prev_dup())
+        decode::<T>(read_pair!(self, prev_dup()))
     }
 
     /// Returns the next `(key, value)` pair of a DUPSORT table.
@@ -204,7 +250,7 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.next_dup(&mut self.inner)?)
         }
-        decode::<T>(self.inner.next_dup())
+        decode::<T>(read_pair!(self, next_dup()))
     }
 
     /// Returns the last `value` of the current duplicate `key`.
@@ -212,8 +258,7 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry_value::<T>(buffered.last_dup(&mut self.inner)?)
         }
-        self.inner
-            .last_dup()
+        read_value!(self, last_dup())
             .map_err(|e| DatabaseError::Read(e.into()))?
             .map(decode_one::<T>)
             .transpose()
@@ -224,7 +269,7 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry::<T>(buffered.next_no_dup(&mut self.inner)?)
         }
-        decode::<T>(self.inner.next_nodup())
+        decode::<T>(read_pair!(self, next_nodup()))
     }
 
     /// Returns the next `value` of a duplicate `key`.
@@ -232,8 +277,7 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
         if let Some(buffered) = &mut self.buffered {
             return decode_entry_value::<T>(buffered.next_dup(&mut self.inner)?)
         }
-        self.inner
-            .next_dup()
+        read_pair!(self, next_dup())
             .map_err(|e| DatabaseError::Read(e.into()))?
             .map(decode_value::<T>)
             .transpose()
@@ -251,8 +295,7 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
                 subkey.encode().as_ref(),
             )?)
         }
-        self.inner
-            .get_both_range(key.encode().as_ref(), subkey.encode().as_ref())
+        read_value!(self, get_both_range(key.encode().as_ref(), subkey.encode().as_ref()))
             .map_err(|e| DatabaseError::Read(e.into()))?
             .map(decode_one::<T>)
             .transpose()
@@ -432,12 +475,13 @@ impl<T: DupSort> DbDupCursorRW<T> for Cursor<RW, T> {
 
 #[cfg(test)]
 mod tests {
+
     use crate::{
         mdbx::{DatabaseArguments, DatabaseEnv, DatabaseEnvKind},
         tables::StorageChangeSets,
         Database,
     };
-    use alloy_primitives::{address, Address, B256, U256};
+    use alloy_primitives::{Address, B256, U256};
     use reth_db_api::{
         cursor::{DbCursorRO, DbDupCursorRW},
         models::{BlockNumberAddress, ClientVersion},
@@ -461,9 +505,9 @@ mod tests {
 
     #[test]
     fn test_import_table_with_range_works_on_dupsort() {
-        let addr1 = address!("0000000000000000000000000000000000000001");
-        let addr2 = address!("0000000000000000000000000000000000000002");
-        let addr3 = address!("0000000000000000000000000000000000000003");
+        let addr1 = Address::with_last_byte(1);
+        let addr2 = Address::with_last_byte(2);
+        let addr3 = Address::with_last_byte(3);
         let source_db = create_test_db();
         let target_db = create_test_db();
         let test_data = vec![
