@@ -36,8 +36,11 @@ pub const STATE_BUFFER_JOURNAL: &str = "StateBufferJournal";
 
 /// Longest key and subkey of any buffered table, together.
 const MAX_KEY_LEN: usize = 65;
-/// Journal values are cut into chunks that fill eight 8 KB pages, header included.
-const JOURNAL_CHUNK: usize = 8 * 8192 - 20;
+/// Journal values are cut into chunks that fill one 8 KB page, header included.
+///
+/// The free pages of a large database are scattered. MDBX gives up looking for a run of them after
+/// a while and makes the file longer, so chunks of several pages would grow it on every commit.
+const JOURNAL_CHUNK: usize = 8192 - 20;
 /// A commit that changes more entries than this, such as a pipeline stage, bypasses the buffer.
 const BULK_COMMIT_ENTRIES: usize = 2_000_000;
 /// Above this many entries, commits move more than one slice.
@@ -1413,6 +1416,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn journal_chunks_take_one_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = DatabaseArguments::test()
+            .with_geometry_page_size(Some(8192))
+            .with_state_buffer_commits(Some(4));
+        let db = init_db(dir.path(), args).unwrap();
+        let tx = db.tx_mut().unwrap();
+        for i in 0..5_000u64 {
+            let account = Account { nonce: i, ..Default::default() };
+            tx.put::<HashedAccounts>(B256::from(U256::from(i)), account).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let txn = db.begin_ro_txn().unwrap();
+        let journal = txn.open_db(Some(STATE_BUFFER_JOURNAL)).unwrap().dbi();
+        let stat = txn.db_stat(journal).unwrap();
+        assert!(stat.entries() > 10);
+        // The last chunk is short and may live in the leaf.
+        assert!(stat.overflow_pages() + 1 >= stat.entries());
+        assert!(stat.overflow_pages() <= stat.entries());
     }
 
     #[test]
